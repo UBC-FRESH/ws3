@@ -75,3 +75,84 @@ def test_subtract_complex_yield(tmp_path):
 
 
 
+
+
+def test_constants_section_skips_text_and_parses_comma_decimals(tmp_path):
+    (tmp_path / 'constants.con').write_text(
+        'COST 12.5\n'
+        'COMMA 0,5\n'
+        'PARTIAL yV_S\n',
+        encoding='latin-1')
+    model = ForestModel('constants', str(tmp_path), base_year=2020)
+    model.import_constants_section(on_invalid='skip')
+    assert model.constants['cost'] == 12.5
+    assert model.constants['comma'] == 0.5
+    assert 'partial' not in model.constants
+    assert any('PARTIAL' in warning or 'partial' in warning for warning in model.import_warnings)
+
+
+def test_constants_section_text_value_raises_by_default(tmp_path):
+    (tmp_path / 'constants.con').write_text('PARTIAL yV_S\n', encoding='latin-1')
+    model = ForestModel('constants', str(tmp_path), base_year=2020)
+    with pytest.raises(ValueError):
+        model.import_constants_section()
+
+
+def test_tabular_yield_resolves_constant_cells(tmp_path):
+    (tmp_path / 'const_yield.con').write_text('COST 12.5\n', encoding='latin-1')
+    (tmp_path / 'const_yield.yld').write_text(
+        '*Y ?\n'
+        '_AGE yV_S yH_S\n'
+        '0 1 2\n'
+        '5 #COST 4\n',
+        encoding='latin-1')
+    model = ForestModel('const_yield', str(tmp_path), base_year=2020)
+    model.import_constants_section()
+    model.import_yields_section()
+    curves = dict(model.yields[0][2])
+    assert curves['yv_s'][0] == 1.0
+    assert curves['yv_s'][5] == 12.5
+    assert curves['yh_s'][0] == 2.0
+    assert curves['yh_s'][5] == 4.0
+
+
+def test_row_yield_drops_undefined_constant_without_crashing(tmp_path):
+    (tmp_path / 'bad_constant.yld').write_text(
+        '*Y ?\n'
+        'yV_S 0 #MISSING 3\n'
+        'yH_S 0 1 2\n',
+        encoding='latin-1')
+    model = ForestModel('bad_constant', str(tmp_path), base_year=2020)
+    model.import_yields_section()
+    curves = dict(model.yields[0][2])
+    assert 'yv_s' not in curves
+    assert curves['yh_s'][0] == 1.0
+    assert curves['yh_s'][10] == 2.0
+    assert any('missing' in warning.lower() for warning in model.import_warnings)
+
+
+def test_missing_theme_mask_code_is_warning_not_keyerror():
+    model = ForestModel('mask', '/tmp', base_year=2020)
+    model._themes.append({'__name__': 'theme0', 'aaa': 'aaa', 'agg': ['aaa', 'fc0017']})
+    assert model.unmask(('fc0017',)) == []
+    assert model._expand_theme(model._themes[0], 'agg') == ['aaa']
+    assert any('fc0017' in warning for warning in model.import_warnings)
+
+
+def test_yield_foreach_block_is_skipped(tmp_path):
+    (tmp_path / 'foreach.yld').write_text(
+        '*Y ?\n'
+        '_AGE yV_S\n'
+        '0 1\n'
+        'FOREACH AAA IN (X,Y)\n'
+        'yCout 1 #COSTAAA\n'
+        'ENDFOR\n'
+        '*Y ?\n'
+        '_AGE yH_S\n'
+        '0 2\n',
+        encoding='latin-1')
+    model = ForestModel('foreach', str(tmp_path), base_year=2020)
+    model.import_yields_section()
+    curves = dict(model.yields[-1][2])
+    assert curves['yh_s'][0] == 2.0
+    assert any('FOREACH' in warning for warning in model.import_warnings)

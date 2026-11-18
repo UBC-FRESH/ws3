@@ -843,6 +843,7 @@ class ForestModel:
         self._theme_basecodes = []
         self.dtypes = {}
         self.constants = {}
+        self.import_warnings = []
         self.output_groups = {}
         self.outputs = {}
         self.applied_actions = {p:{acode:{} for acode in list(self.actions.keys())} for p in self.periods}
@@ -873,6 +874,41 @@ class ForestModel:
         Returns number of themes
         """
         return len(self._themes)
+
+    def _record_import_warning(self, message):
+        """Record a non-fatal model-import anomaly once, preserving order."""
+        if message not in self.import_warnings:
+            self.import_warnings.append(message)
+
+    def _parse_numeric_token(self, token, context):
+        """
+        Parse a Woodstock numeric cell, resolving ``#CONSTANT`` references and
+        accepting comma decimal separators used by some BFEC bundles.
+
+        :param str token: Raw token from a model file.
+        :param str context: Human-readable location used in error messages.
+        :return: Parsed float value.
+        :rtype: float
+        """
+        text = token.strip()
+        if text.startswith('#'):
+            name = text[1:].lower()
+            if name not in self.constants:
+                raise ValueError("%s references undefined constant %r" % (context, text))
+            value = self.constants[name]
+            if isinstance(value, str):
+                raise ValueError("%s references text-valued constant %r" % (context, text))
+            return float(value)
+        try:
+            return float(text)
+        except ValueError:
+            if ',' in text and '.' not in text:
+                try:
+                    return float(text.replace(',', '.'))
+                except ValueError:
+                    pass
+            raise ValueError("%s is not numeric: %r" % (context, text)) from None
+
         
     def reset(self):
         """
@@ -2132,19 +2168,33 @@ class ForestModel:
         self._actions = t
         return [c] if t[c] == c else list(_cfi(self._expand_action(t, c) for c in t[c]))
                 
-    def _expand_theme(self, t, c, verbose=False): # depth-first search recursive aggregate theme code expansion
+    def _expand_theme(self, t, c, verbose=False, theme_index=None): # depth-first search recursive aggregate theme code expansion
         if verbose > 1:
             print('ws3.forest.ForestModel._expand_theme', t, c)
             print(c)
-        return [c] if t[c] == c else list(_cfi(self._expand_theme(t, c) for c in t[c]))
+        if c not in t:
+            self._record_import_warning(
+                "theme%s: mask code %r is not defined; matching development types are skipped"
+                % ('' if theme_index is None else theme_index, c)
+            )
+            return []
+        if t[c] == c:
+            return [c]
+        return list(_cfi(self._expand_theme(t, child, verbose, theme_index) for child in t[c]))
 
     def match_mask(self, mask, key):
         """
         Returns True if key matches mask.
         """
+        if len(mask) != len(key):
+            self._record_import_warning(
+                "mask with %d codes cannot match a %d-theme development type; treating as no match"
+                % (len(mask), len(key))
+            )
+            return False
         for ti, tac in enumerate(mask):
             if tac == '?': continue # wildcard matches all keys
-            tacs = self._expand_theme(self._themes[ti], tac)
+            tacs = self._expand_theme(self._themes[ti], tac, theme_index=ti)
             if key[ti] not in tacs: return False # reject key
         return True # key matches
         
@@ -2155,21 +2205,27 @@ class ForestModel:
         """
         if isinstance(mask, str): # Woodstock-style string mask format
             mask = tuple(re.sub(r'\s+', ' ', mask).lower().split(' '))
-            assert len(mask) == self.nthemes() # must be bad mask if wrong theme count
-        else:
-            try:
-                assert isinstance(mask, tuple) and len(mask) == self.nthemes()
-            except:
-                print(len(mask), type(mask), mask)
-                assert False
+        if len(mask) != self.nthemes():
+            self._record_import_warning(
+                "mask has %d codes but the model has %d themes; no development types match"
+                % (len(mask), self.nthemes())
+            )
+            return []
         dtype_keys = copy.copy(list(self.dtypes.keys())) # filter this
         for ti, tac in enumerate(mask):
             if tac == '?': continue # wildcard matches all
-            tacs = self._expand_theme(self._themes[ti], tac, verbose=verbose) if tac in self._themes[ti] else []
+            if tac not in self._themes[ti]:
+                self._record_import_warning(
+                    "theme%d: mask code %r is not defined; no development types match"
+                    % (ti, tac)
+                )
+                tacs = []
+            else:
+                tacs = self._expand_theme(self._themes[ti], tac, verbose=verbose, theme_index=ti)
             dtype_keys = [dtk for dtk in dtype_keys if dtk[ti] in tacs] # exclude bad matches
         return dtype_keys
 
-    def import_constants_section(self, filename_suffix='con', encoding=None):
+    def import_constants_section(self, filename_suffix='con', encoding=None, on_invalid='raise'):
         """
         Imports CONSTANTS section from a Forest model.
 
@@ -2178,13 +2234,32 @@ class ForestModel:
             - Each line in the section represents a constant and its value.
             - Constants are stored in a dictionary where the keys are the constant names and the values are their respective values.
             - The section should contain information about various constants used in the model.
+
+        :param str on_invalid: ``'raise'`` (default) fails on malformed lines.
+            ``'skip'`` records a warning and skips the line. BFEC bundles mix
+            text-valued partial declarations into the constants section.
         """
         with io.StringIO(read_model_text('%s/%s.%s' % (self.model_path, self.model_name, filename_suffix), encoding)) as f:
             for lnum, l in enumerate(f):
                 if re.match(r'^\s*(;|$)', l): continue # skip comments and blank lines
                 l = l.strip().partition(';')[0].strip() # strip leading whitespace, trailing comments
                 t = re.split(r'\s+', l)
-                self.constants[t[0].lower()] = float(t[1])
+                name = t[0].lower()
+                if len(t) < 2:
+                    message = "constants: line %d defines %r without a value" % (lnum + 1, name)
+                    if on_invalid == 'raise':
+                        raise ValueError(message)
+                    self._record_import_warning(message)
+                    continue
+                try:
+                    value = self._parse_numeric_token(t[1], "constant %r" % name)
+                except ValueError as exc:
+                    message = "constants: skipped line %d: %s" % (lnum + 1, exc)
+                    if on_invalid == 'raise':
+                        raise ValueError("Failed CONSTANTS import on line %d: %s" % (lnum + 1, exc)) from exc
+                    self._record_import_warning(message)
+                    continue
+                self.constants[name] = value
 
     def import_yields_section(self,
                                filename_suffix='yld',
@@ -2196,6 +2271,9 @@ class ForestModel:
         Imports YIELDS section from a Forest model.
         """
         def flush_ycomps(t, m, n, c):
+            n = [y for y in n if y not in invalid_ynames and y in c]
+            if not n:
+                return
             if t == 'a': # age-based ycomps
                 _c = lambda y: self.register_curve(core.Curve(y,
                                                               points=c[y],
@@ -2226,30 +2304,73 @@ class ForestModel:
         mask = ('?',) * self.nthemes()
         ynames = []
         data = None
+        invalid_ynames = set()
+        foreach_depth = 0
+        foreach_stack: list[tuple] = []
+        is_tabular = False
+        newyield = False
         with io.StringIO(read_model_text('%s/%s.%s' % (self.model_path, self.model_name, filename_suffix), encoding)) as f:
             for lnum, l in enumerate(f):
                 if re.match(r'^\s*(;|$)', l): continue # skip comments and blank lines
                 l = l.strip().partition(';')[0].strip() # strip leading whitespace and trailing comments
                 t = re.split(r'\s+', l)
+                keyword = t[0].upper()
+                if keyword == 'FOREACH':
+                    if foreach_depth == 0:
+                        flush_ycomps(ytype, mask, ynames, data)
+                        foreach_stack.append(
+                            (ytype, mask, ynames, data, invalid_ynames, is_tabular, newyield)
+                        )
+                        ynames = []
+                        data = None
+                        invalid_ynames = set()
+                        self._record_import_warning(
+                            "yields: skipped FOREACH block starting at line %d "
+                            "(Woodstock macro expansion is not supported)" % (lnum + 1)
+                        )
+                    foreach_depth += 1
+                    continue
+                if keyword == 'ENDFOR':
+                    if foreach_depth:
+                        foreach_depth -= 1
+                        if foreach_depth == 0 and foreach_stack:
+                            (ytype, mask, ynames, data, invalid_ynames,
+                             is_tabular, newyield) = foreach_stack.pop()
+                    else:
+                        self._record_import_warning(
+                            "yields: ignored stray ENDFOR at line %d" % (lnum + 1)
+                        )
+                    continue
+                if foreach_depth:
+                    continue
                 if t[0].startswith('*Y'): # new yield definition
                     newyield = True
                     flush_ycomps(ytype, mask, ynames, data) # apply yield from previous block
                     ytype = self._ytypes[t[0]]
                     mask = tuple(_t.lower() for _t in t[1:])
+                    if len(mask) > n:
+                        self._record_import_warning(
+                            "yields: truncated %d trailing token(s) from mask at line %d"
+                            % (len(mask) - n, lnum + 1)
+                        )
+                        mask = mask[:n]
                     mask = mask_func(mask) if mask_func else mask
                     if verbose: print(lnum, ' '.join(mask))
+                    invalid_ynames = set()
                     continue
                 if newyield:
                     if t[0] == '_AGE':
                         is_tabular = True
                         ynames = [_t.lower() for _t in t[1:]]
                         data = {yname:[] for yname in ynames}
+                        invalid_ynames = set()
                         newyield = False
                         continue
                     else:
                         is_tabular = False
                         ynames = []
                         data = {}
+                        invalid_ynames = set()
                         newyield = False
                 else:
                     if t[0] == '_AGE': # same yield block, new table
@@ -2257,24 +2378,72 @@ class ForestModel:
                         is_tabular = True
                         ynames = [_t.lower() for _t in t[1:]]
                         data = {yname:[] for yname in ynames}
+                        invalid_ynames = set()
                         newyield = False
                         continue
                 if is_tabular:
                     try:
                         x = int(t[0]) * age_multiplier
-                    except:
-                        print(lnum, l)
+                    except ValueError:
+                        self._record_import_warning(
+                            "yields: skipped table row at line %d (bad age %r)"
+                            % (lnum + 1, t[0])
+                        )
+                        continue
                     for i, yname in enumerate(ynames):
-                        data[yname].append((x, float(t[i+1])))
+                        if yname in invalid_ynames:
+                            continue
+                        try:
+                            value = self._parse_numeric_token(
+                                t[i + 1], "yield %r age %d" % (yname, x))
+                        except (IndexError, ValueError) as exc:
+                            invalid_ynames.add(yname)
+                            self._record_import_warning(
+                                "yields: dropped %r at line %d: %s"
+                                % (yname, lnum + 1, exc)
+                            )
+                            continue
+                        data[yname].append((x, value))
                 else:
                     if ytype in 'at': # standard or time-based yield (extract xy values)
                         if not common.is_num(t[0]): # first line of row-based yield component
                             yname = t[0].lower()
                             ynames.append(yname)
-                            start = int(t[1]) * period_step
-                            data[yname] = [(start + (i * period_step), float(t[i+2]))
-                                           for i in range(len(t) - 2)]
+                            try:
+                                start = int(self._parse_numeric_token(
+                                    t[1], "yield %r start age" % yname)) * period_step
+                                points = [
+                                    (start + (i * period_step),
+                                     self._parse_numeric_token(
+                                         t[i + 2],
+                                         "yield %r value %d" % (yname, i)))
+                                    for i in range(len(t) - 2)
+                                ]
+                            except (IndexError, ValueError) as exc:
+                                invalid_ynames.add(yname)
+                                data[yname] = []
+                                self._record_import_warning(
+                                    "yields: dropped %r at line %d: %s"
+                                    % (yname, lnum + 1, exc)
+                                )
+                                continue
+                            data[yname] = points
                         else: # continuation of row-based yield compontent
+                            if not ynames:
+                                self._record_import_warning(
+                                    "yields: skipped continuation row at line %d "
+                                    "without a yield name" % (lnum + 1)
+                                )
+                                continue
+                            yname = ynames[-1]
+                            if yname in invalid_ynames:
+                                continue
+                            if not data.get(yname):
+                                self._record_import_warning(
+                                    "yields: skipped continuation row at line %d "
+                                    "without prior values for %r" % (lnum + 1, yname)
+                                )
+                                continue
                             x_last = data[yname][-1][0]
                             if len(data[yname]) >= 2:
                                 step = data[yname][1][0] - data[yname][0][0]
@@ -2282,8 +2451,22 @@ class ForestModel:
                                 step = period_step
                             if not step:
                                 step = period_step
-                            data[yname].extend([(x_last + step * (i + 1), float(t[i]))
-                                                for i in range(len(t))])
+                            try:
+                                points = [
+                                    (x_last + step * (i + 1),
+                                     self._parse_numeric_token(
+                                         t[i],
+                                         "yield %r continuation value %d" % (yname, i)))
+                                    for i in range(len(t))
+                                ]
+                            except ValueError as exc:
+                                invalid_ynames.add(yname)
+                                self._record_import_warning(
+                                    "yields: dropped %r at line %d: %s"
+                                    % (yname, lnum + 1, exc)
+                                )
+                                continue
+                            data[yname].extend(points)
                     else:
                         yname = t[0].lower()
                         ynames.append(yname)
