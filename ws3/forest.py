@@ -32,6 +32,7 @@ The ``ForestModel`` and ``DevelopmentType`` classes constitute the core function
 import math
 import sys
 import re
+import io
 import copy
 import operator
 import random
@@ -69,6 +70,40 @@ from ws3.forest_helper import init_worker_gen_vars, worker_gen_vars
 from ws3.forest_helper import worker_cmp_cflw_batch, worker_cmp_cflw_phase3, worker_cmp_cflw_phase3_batch
 from ws3.forest_helper import worker_cmp_cgen_batch, worker_cmp_cgen_phase3, worker_cmp_cgen_phase3_batch
 from ws3.forest_helper import PersistentWorkerPool
+
+
+MODEL_FILE_FALLBACK_ENCODINGS = ('utf-8-sig', 'cp1252', 'latin-1')
+"""Encodings tried, in order, when reading model text files without an explicit encoding.
+
+Quebec BFEC/Woodstock model files are commonly Latin-1/CP1252. Decoding is
+lossless: UTF-8 is tried first (stripping any BOM), then the Windows-1252
+superset, then ISO-8859-1, which maps every byte. Pass ``encoding=...`` to any
+``import_*_section`` method to bypass the fallback and fail on bad bytes.
+"""
+
+
+def read_model_text(path, encoding=None):
+    """
+    Read a Woodstock model text file, decoding UTF-8 first and falling back to
+    CP1252 then Latin-1.
+
+    :param str path: Path to the model file.
+    :param str encoding: Optional explicit encoding. When given, decoding is
+        strict and a ``UnicodeDecodeError`` is raised for invalid bytes.
+    :return: Decoded file contents.
+    :rtype: str
+    """
+    if encoding is not None:
+        with open(path, 'r', encoding=encoding) as f:
+            return f.read()
+    with open(path, 'rb') as f:
+        raw = f.read()
+    for candidate in MODEL_FILE_FALLBACK_ENCODINGS:
+        try:
+            return raw.decode(candidate)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError('Unable to decode model file %r using %s' % (path, MODEL_FILE_FALLBACK_ENCODINGS))
 
 
 class GreedyAreaSelector:
@@ -175,6 +210,7 @@ class DevelopmentType:
         self._resolvers = {'MULTIPLY':self._resolver_multiply,
                            'DIVIDE':self._resolver_divide,
                            'SUM':self._resolver_sum,
+                           'SUBTRACT':self._resolver_subtract,
                            'CAI':self._resolver_cai,
                            'MAI':self._resolver_mai,
                            'YTP':self._resolver_ytp,
@@ -350,6 +386,11 @@ class DevelopmentType:
         args = [self._o(s.lower()) for s in re.split(r'\s?,\s?', re.search(r'(?<=\().*(?=\))', d).group(0))] 
         ytype_set = set(a.type for a in args if isinstance(a, core.Curve))
         return ytype_set.pop() if len(ytype_set) == 1 else 'c', self._rc(reduce(lambda x, y: x+y, [a for a in args]))
+
+    def _resolver_subtract(self, yname, d):
+        args = [self._o(s.lower()) for s in re.split(r'\s?,\s?', re.search(r'(?<=\().*(?=\))', d).group(0))]
+        ytype_set = set(a.type for a in args if isinstance(a, core.Curve))
+        return ytype_set.pop() if len(ytype_set) == 1 else 'c', self._rc(reduce(lambda x, y: x-y, args))
         
     def _resolver_cai(self, yname, d):
         arg = self._o(re.split(r'\s?,\s?', re.search(r'(?<=\().*(?=\))', d).group(0))[0])
@@ -1990,12 +2031,11 @@ class ForestModel:
                 expression += ' '
                 expression += l       
         
-    def import_outputs_section(self, filename_suffix='out'):
+    def import_outputs_section(self, filename_suffix='out', encoding=None):
         """
         Imports OUTPUTS section from a Forest model.
         """
-        with open('%s/%s.%s' % (self.model_path, self.model_name, filename_suffix)) as f:
-            s = f.read()
+        s = read_model_text('%s/%s.%s' % (self.model_path, self.model_name, filename_suffix), encoding)
         self._resolve_outputs_buffer(s)
 
     def add_theme(self, name, basecodes=[], aggs={}, description=''):
@@ -2018,12 +2058,11 @@ class ForestModel:
         for c in aggs:            
             self._themes[-1][c] = aggs[c]
         
-    def import_landscape_section(self, filename_suffix='lan', ti_offset=0):
+    def import_landscape_section(self, filename_suffix='lan', ti_offset=0, encoding=None):
         """
         Imports LANDSCAPE section from a Forest model.
         """
-        with open('%s/%s.%s' % (self.model_path, self.model_name, filename_suffix)) as f:
-            data = f.read()
+        data = read_model_text('%s/%s.%s' % (self.model_path, self.model_name, filename_suffix), encoding)
         _data = re.search(r'\*THEME.*', data, re.M|re.S).group(0) # strip leading junk
         t_data = re.split(r'\*THEME.*\n', _data)[1:] # split into theme-wise chunks
         for ti, t in enumerate(t_data, start=ti_offset):
@@ -2057,7 +2096,8 @@ class ForestModel:
                              model_name=None,
                              filename_suffix='are',
                              import_empty=False,
-                             convert_periods_to_years=None):
+                             convert_periods_to_years=None,
+                             encoding=None):
         """
         Imports AREAS section from a Forest model.
 
@@ -2071,7 +2111,7 @@ class ForestModel:
         model_path = self.model_path if not model_path else model_path
         model_name = self.model_name if not model_name else model_name
         multiplier = self._resolve_period_multiplier(convert_periods_to_years)
-        with open('%s/%s.%s' % (model_path, model_name, filename_suffix)) as f:
+        with io.StringIO(read_model_text('%s/%s.%s' % (model_path, model_name, filename_suffix), encoding)) as f:
             for l in f:
                 try:
                     if re.match(r'^\s*(;|$)', l): continue # skip comments and blank lines
@@ -2129,7 +2169,7 @@ class ForestModel:
             dtype_keys = [dtk for dtk in dtype_keys if dtk[ti] in tacs] # exclude bad matches
         return dtype_keys
 
-    def import_constants_section(self, filename_suffix='con'):
+    def import_constants_section(self, filename_suffix='con', encoding=None):
         """
         Imports CONSTANTS section from a Forest model.
 
@@ -2139,7 +2179,7 @@ class ForestModel:
             - Constants are stored in a dictionary where the keys are the constant names and the values are their respective values.
             - The section should contain information about various constants used in the model.
         """
-        with open('%s/%s.%s' % (self.model_path, self.model_name, filename_suffix)) as f:
+        with io.StringIO(read_model_text('%s/%s.%s' % (self.model_path, self.model_name, filename_suffix), encoding)) as f:
             for lnum, l in enumerate(f):
                 if re.match(r'^\s*(;|$)', l): continue # skip comments and blank lines
                 l = l.strip().partition(';')[0].strip() # strip leading whitespace, trailing comments
@@ -2150,7 +2190,8 @@ class ForestModel:
                                filename_suffix='yld',
                                mask_func=None,
                                verbose=False,
-                               convert_periods_to_years=None):
+                               convert_periods_to_years=None,
+                               encoding=None):
         """
         Imports YIELDS section from a Forest model.
         """
@@ -2185,7 +2226,7 @@ class ForestModel:
         mask = ('?',) * self.nthemes()
         ynames = []
         data = None
-        with open('%s/%s.%s' % (self.model_path, self.model_name, filename_suffix)) as f:
+        with io.StringIO(read_model_text('%s/%s.%s' % (self.model_path, self.model_name, filename_suffix), encoding)) as f:
             for lnum, l in enumerate(f):
                 if re.match(r'^\s*(;|$)', l): continue # skip comments and blank lines
                 l = l.strip().partition(';')[0].strip() # strip leading whitespace and trailing comments
@@ -2253,7 +2294,8 @@ class ForestModel:
                                filename_suffix='act',
                                mask_func=None,
                                nthemes=None,
-                               convert_periods_to_years=None):
+                               convert_periods_to_years=None,
+                               encoding=None):
         """
         Imports ACTIONS section from a Forest model.
 
@@ -2278,7 +2320,8 @@ class ForestModel:
         aggregates = {}
         partials = {}
         keyword = ''
-        with open('%s/%s.%s' % (self.model_path, self.model_name, filename_suffix)) as f: s = f.read().lower()
+        with io.StringIO(read_model_text('%s/%s.%s' % (self.model_path, self.model_name, filename_suffix), encoding)) as f:
+            s = f.read().lower()
         s = re.sub(r'\{.*?\}', '', s, flags=re.M|re.S) # remove curly-bracket comments
         for l in re.split(r'[\r\n]+', s, flags=re.M|re.S):
             if re.match(r'^\s*(;|$)', l): continue # skip comments and blank lines
@@ -2379,7 +2422,8 @@ class ForestModel:
                                    filename_suffix='trn',
                                    mask_func=None,
                                    nthemes=None,
-                                   convert_periods_to_years=None):
+                                   convert_periods_to_years=None,
+                                   encoding=None):
         """
         Imports TRANSITIONS section from a Forest model.
         """
@@ -2400,7 +2444,7 @@ class ForestModel:
                     for x in self.resolve_condition(scond, k): # store targets
                         dt.transitions[acode, x] = sources[smask, scond] 
         acode = None
-        with open('%s/%s.%s' % (self.model_path, self.model_name, filename_suffix)) as f:
+        with io.StringIO(read_model_text('%s/%s.%s' % (self.model_path, self.model_name, filename_suffix), encoding)) as f:
             s = f.read()
         s = re.sub(r'\{.*?\}', '', s, flags=re.M|re.S) # remove curly-bracket comments
         for l in re.split(r'[\r\n]+', s, flags=re.M|re.S):
@@ -2480,7 +2524,8 @@ class ForestModel:
                                 filename_suffix='seq',
                                 replace_commas=True,
                                 filename_prefix=None,
-                                convert_periods_to_years=None):
+                                convert_periods_to_years=None,
+                                encoding=None):
         """
         Imports SCHEDULE section from a Forest model.
         """
@@ -2488,7 +2533,7 @@ class ForestModel:
         age_multiplier = self._resolve_period_multiplier(convert_periods_to_years)
         schedule = []
         n = self.nthemes()
-        with open('%s/%s.%s' % (self.model_path, filename_prefix, filename_suffix)) as f:
+        with io.StringIO(read_model_text('%s/%s.%s' % (self.model_path, filename_prefix, filename_suffix), encoding)) as f:
             for lnum, l in enumerate(f):
                 if re.match(r'^\s*(;|$)', l): continue # skip comments and blank lines
                 l = l.lower().strip().partition(';')[0].strip() # strip leading whitespace and trailing comments
